@@ -13,15 +13,21 @@ MAX_TOOL_CALLS = 10
 
 
 def load_env() -> None:
-    """Load environment variables from .env.agent.secret."""
-    env_file = os.path.join(os.path.dirname(__file__), ".env.agent.secret")
-    if os.path.exists(env_file):
-        with open(env_file) as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    key, value = line.split("=", 1)
-                    os.environ.setdefault(key.strip(), value.strip())
+    """Load environment variables from .env.agent.secret and .env.docker.secret."""
+    # Load from both env files, with .env.agent.secret taking precedence
+    env_files = [
+        os.path.join(os.path.dirname(__file__), ".env.docker.secret"),
+        os.path.join(os.path.dirname(__file__), ".env.agent.secret"),
+    ]
+    
+    for env_file in env_files:
+        if os.path.exists(env_file):
+            with open(env_file) as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#") and "=" in line:
+                        key, value = line.split("=", 1)
+                        os.environ.setdefault(key.strip(), value.strip())
 
 
 def get_project_root() -> Path:
@@ -82,30 +88,94 @@ def read_file(path: str) -> str:
 def list_files(path: str) -> str:
     """
     List files and directories at a given path.
-    
+
     Args:
         path: Relative directory path from project root.
-    
+
     Returns:
         Newline-separated listing of entries, or an error message.
     """
     valid, result = validate_path(path)
     if not valid:
         return result
-    
+
     dir_path = Path(result)
-    
+
     if not dir_path.exists():
         return f"Error: Directory '{path}' does not exist"
-    
+
     if not dir_path.is_dir():
         return f"Error: '{path}' is not a directory"
-    
+
     try:
         entries = sorted(dir_path.iterdir())
         return "\n".join(entry.name for entry in entries)
     except Exception as e:
         return f"Error listing directory: {e}"
+
+
+def query_api(method: str, path: str, body: str | None = None) -> str:
+    """
+    Call the backend API with the given method and path.
+
+    Args:
+        method: HTTP method (GET, POST, PUT, DELETE, PATCH)
+        path: API endpoint path (e.g., '/items/', '/analytics/completion-rate')
+        body: Optional JSON request body for POST/PUT/PATCH requests
+
+    Returns:
+        JSON string with status_code and body, or an error message.
+    """
+    api_base = os.environ.get("AGENT_API_BASE_URL", "http://localhost:42002")
+    lms_api_key = os.environ.get("LMS_API_KEY", "")
+
+    url = f"{api_base.rstrip('/')}{path}"
+    headers = {
+        "Content-Type": "application/json",
+    }
+    
+    # Add authentication header if LMS_API_KEY is available
+    if lms_api_key:
+        headers["Authorization"] = f"Bearer {lms_api_key}"
+
+    try:
+        with httpx.Client(timeout=30.0) as client:
+            if method.upper() == "GET":
+                response = client.get(url, headers=headers)
+            elif method.upper() == "POST":
+                response = client.post(url, headers=headers, json=json.loads(body) if body else None)
+            elif method.upper() == "PUT":
+                response = client.put(url, headers=headers, json=json.loads(body) if body else None)
+            elif method.upper() == "DELETE":
+                response = client.delete(url, headers=headers)
+            elif method.upper() == "PATCH":
+                response = client.patch(url, headers=headers, json=json.loads(body) if body else None)
+            else:
+                return json.dumps({
+                    "status_code": 400,
+                    "body": {"error": f"Unsupported HTTP method: {method}"}
+                })
+
+            # Try to parse response body as JSON
+            try:
+                response_body = response.json()
+            except (json.JSONDecodeError, ValueError):
+                response_body = response.text
+
+            return json.dumps({
+                "status_code": response.status_code,
+                "body": response_body
+            })
+    except httpx.ConnectError as e:
+        return json.dumps({
+            "status_code": 0,
+            "body": {"error": f"Cannot connect to API at {url}: {e}"}
+        })
+    except Exception as e:
+        return json.dumps({
+            "status_code": 0,
+            "body": {"error": str(e)}
+        })
 
 
 # Tool definitions for function calling
@@ -143,6 +213,32 @@ TOOLS = [
                 "required": ["path"]
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_api",
+            "description": "Call the backend API to fetch data or perform operations. Use for questions about database contents, API behavior, status codes, or runtime system state.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "method": {
+                        "type": "string",
+                        "description": "HTTP method (GET, POST, PUT, DELETE, PATCH)",
+                        "enum": ["GET", "POST", "PUT", "DELETE", "PATCH"]
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "API endpoint path, e.g., '/items/', '/analytics/completion-rate'"
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Optional JSON request body for POST/PUT/PATCH requests"
+                    }
+                },
+                "required": ["method", "path"]
+            }
+        }
     }
 ]
 
@@ -150,6 +246,7 @@ TOOLS = [
 TOOL_FUNCTIONS = {
     "read_file": read_file,
     "list_files": list_files,
+    "query_api": query_api,
 }
 
 
@@ -216,27 +313,40 @@ def execute_tool(tool_call: dict) -> str:
 def run_agentic_loop(question: str) -> tuple[str, str, list[dict]]:
     """
     Run the agentic loop: ask LLM, execute tools, repeat until answer.
-    
+
     Args:
         question: The user's question
-    
+
     Returns:
         Tuple of (answer, source, tool_calls_list)
     """
-    # System prompt to guide the LLM
-    system_prompt = """You are a helpful assistant that answers questions using the project wiki.
+    # System prompt to guide the LLM on tool selection
+    system_prompt = """You are a helpful assistant that answers questions using available tools.
 
-You have access to two tools:
+You have access to three tools:
 1. list_files - List files in a directory
-2. read_file - Read the contents of a file
+2. read_file - Read the contents of a file from the project repository
+3. query_api - Call the backend API to fetch data or perform operations
 
-To answer questions:
-1. First use list_files to discover relevant files in the wiki/ directory
-2. Then use read_file to read the contents of relevant files
-3. Find the answer in the file contents
-4. Provide the answer with a source reference (file path with section anchor if applicable)
+Tool selection guide:
+- Use `list_files` to discover files in a directory (e.g., wiki/, backend/app/routers/)
+- Use `read_file` to read file contents (wiki documentation, source code, config files like docker-compose.yml)
+- Use `query_api` to query the running backend API for:
+  - Database contents (item counts, learner data, scores)
+  - API behavior (status codes, responses, error messages)
+  - Runtime analytics (completion rates, pass rates, top learners)
+  - Questions about what the API returns when you make a request
 
-Format your final answer clearly and include the source as: filepath.md#section-name
+For wiki/documentation questions: use list_files to explore, then read_file to get details
+For source code questions: use read_file directly on the code path
+For live data, API behavior, or runtime questions: use query_api
+
+When using query_api:
+- Use GET for fetching data
+- Use POST/PUT/DELETE for modifying data
+- The path should start with / (e.g., '/items/', '/analytics/completion-rate')
+
+Format your final answer clearly. For file-based answers, include the source as: filepath.md#section-name
 
 Limit: Do not make more than 10 tool calls."""
 
@@ -260,7 +370,8 @@ Limit: Do not make more than 10 tool calls."""
         
         if not tool_calls:
             # No tool calls - LLM provided final answer
-            answer = message.get("content", "")
+            # Use (content or "") to handle case where content is null (not missing)
+            answer = message.get("content") or ""
             
             # Try to extract source from the answer
             # Look for patterns like "wiki/file.md#section" or "filepath.md#section"
